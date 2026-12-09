@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -5,21 +6,39 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
+import bcrypt from 'bcryptjs';
 import { ScoreboardStore } from './scoreboard_store.js';
+import tournamentStore from './tournament_store.js';
 import {
   findLatestPointsFormatFile,
   isPointsFormatFilename,
   parsePointsFormatText
 } from './points_format.js';
+import db from './db/index.js';
+import {
+  authenticateAdminRequest,
+  checkLoginRateLimit,
+  checkReadAccess,
+  checkVisionKeyRequest,
+  clearLoginRateLimit,
+  getClientIp,
+  getOverlayKey,
+  signAdminToken
+} from './middleware/auth.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+// Ensure .env inside server/ loads even if started from repo root
+import dotenv from 'dotenv';
+dotenv.config({ path: path.join(__dirname, '.env') });
 
 const PORT = process.env.PORT || 3001;
 const DIST_PATH = path.join(__dirname, '..', 'frontend', 'dist');
 const HEALTHBAR_DIST_PATH = path.join(__dirname, '..', 'frontend_team_table', 'dist');
 const TOP4_DIST_PATH = path.join(__dirname, '..', 'frontend_4player_roster', 'dist');
 const OVERLAYS_DIR = path.join(__dirname, 'overlays');
+const UPLOADS_DIR = path.join(__dirname, 'uploads');
 
 function tryServeSpaDir(res, appDir, subPath) {
   if (!fs.existsSync(appDir)) return false;
@@ -61,8 +80,18 @@ const MIME_TYPES = {
   '.webp': 'image/webp',
   '.gif': 'image/gif',
   '.avif': 'image/avif',
-  '.ico': 'image/x-icon'
+  '.ico': 'image/x-icon',
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/x-m4v',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.ogv': 'video/ogg'
 };
+
+const ALLOWED_MEDIA_EXTS = new Set([
+  '.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.avif',
+  '.mp4', '.m4v', '.webm', '.mov', '.ogv'
+]);
 
 const ALLOWED_LOGO_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.avif']);
 const ROSTER_INPUT_DIR = path.join(__dirname, '..', 'vision-engine', 'roster_input');
@@ -327,6 +356,97 @@ function broadcastState(state) {
   }
 }
 
+function broadcastTournament(tournamentState) {
+  const payload = JSON.stringify({
+    type: 'tournament:update',
+    timestamp: new Date().toISOString(),
+    data: {
+      ...tournamentState,
+      availableLogos: listAvailableLogos()
+    }
+  });
+
+  for (const client of Array.from(wsClients)) {
+    if (!client.destroyed && client.writable) {
+      sendWsFrame(client, payload);
+    } else {
+      wsClients.delete(client);
+    }
+  }
+
+  for (const res of Array.from(sseClients)) {
+    try {
+      res.write(`data: ${payload}\n\n`);
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+}
+
+function listAvailableLogos() {
+  const results = [];
+  const seen = new Set();
+  const logoDirs = [
+    path.join(ROSTER_INPUT_DIR, 'LOGOS'),
+    path.join(PROJECT_ROOT_DIR, 'LOGOS'),
+    path.join(PROJECT_ROOT_DIR, 'logos')
+  ];
+  for (const dir of logoDirs) {
+    if (!fs.existsSync(dir)) continue;
+    try {
+      for (const fname of fs.readdirSync(dir)) {
+        const ext = path.extname(fname).toLowerCase();
+        if (!ALLOWED_LOGO_EXTS.has(ext)) continue;
+        const norm = fname.toLowerCase();
+        if (seen.has(norm)) continue;
+        seen.add(norm);
+        const relFolder = path.basename(dir);
+        results.push({
+          filename: fname,
+          label: path.basename(fname, ext),
+          url: `/api/roster/logo?file=${encodeURIComponent(`${relFolder}/${fname}`)}`
+        });
+      }
+    } catch {}
+  }
+  return results;
+}
+
+function serveMediaWithRange(req, res, filePath) {
+  const stat = fs.statSync(filePath);
+  const ext = path.extname(filePath).toLowerCase();
+  const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+  const totalSize = stat.size;
+  const range = req.headers.range;
+
+  if (range) {
+    const match = range.match(/^bytes=(\d*)-(\d*)$/);
+    if (match) {
+      const start = match[1] ? parseInt(match[1], 10) : 0;
+      const end = match[2] ? Math.min(parseInt(match[2], 10), totalSize - 1) : totalSize - 1;
+      if (start <= end && start < totalSize) {
+        res.writeHead(206, {
+          'Content-Range': `bytes ${start}-${end}/${totalSize}`,
+          'Accept-Ranges': 'bytes',
+          'Content-Length': (end - start) + 1,
+          'Content-Type': contentType,
+          'Cache-Control': 'no-cache'
+        });
+        fs.createReadStream(filePath, { start, end }).pipe(res);
+        return;
+      }
+    }
+  }
+
+  res.writeHead(200, {
+    'Accept-Ranges': 'bytes',
+    'Content-Length': totalSize,
+    'Content-Type': contentType,
+    'Cache-Control': 'no-cache'
+  });
+  fs.createReadStream(filePath).pipe(res);
+}
+
 // RFC 6455 Minimal WebSocket Implementation
 function sendWsFrame(socket, message) {
   try {
@@ -458,26 +578,107 @@ function handleWsUpgrade(req, socket, head) {
   socket.on('error', () => wsClients.delete(socket));
 }
 
+function sendJson(res, statusCode, payload, extraHeaders = {}) {
+  res.writeHead(statusCode, { 'Content-Type': 'application/json', ...extraHeaders });
+  return res.end(JSON.stringify(payload));
+}
+
+function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new Error('Request body too large'));
+        req.destroy();
+        return;
+      }
+      body += chunk;
+    });
+    req.on('end', () => {
+      try {
+        resolve(body ? JSON.parse(body) : {});
+      } catch (err) {
+        reject(new Error('Invalid JSON payload'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
 // HTTP Server
-const server = http.createServer((req, res) => {
+const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost:' + PORT}`);
 
-  // CORS headers
+  // CORS headers (supports Admin Auth Bearer, Vision X-Vision-Key, and Tailscale Funnel)
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Vision-Key, X-Overlay-Key, X-File-Name');
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
     return res.end();
   }
 
-  // SSE Stream endpoint
-  if (url.pathname === '/api/stream') {
+  // -------------------- AUTH ROUTES --------------------
+  if (url.pathname === '/api/auth/login' && req.method === 'POST') {
+    const clientIp = getClientIp(req);
+    const rate = checkLoginRateLimit(clientIp);
+    if (!rate.allowed) {
+      return sendJson(
+        res,
+        429,
+        { error: `Too many login attempts. Retry in ${rate.retryAfterSec}s.` },
+        { 'Retry-After': String(rate.retryAfterSec) }
+      );
+    }
+    try {
+      const { username, password } = await readJsonBody(req);
+      const user = await db.getUserByUsername(username);
+      if (!user) {
+        return sendJson(res, 401, { error: 'Invalid username or password' });
+      }
+      if (user.is_active !== true) {
+        return sendJson(res, 401, { error: 'Account disabled. Contact SUPER_ADMIN.' });
+      }
+      const validPass = await bcrypt.compare(String(password || ''), user.password_hash);
+      if (!validPass) {
+        return sendJson(res, 401, { error: 'Invalid username or password' });
+      }
+      clearLoginRateLimit(clientIp);
+      const safeUser = { id: user.id, username: user.username, role: user.role, is_active: user.is_active };
+      const token = signAdminToken(safeUser);
+      await db.logAdminAudit({
+        userId: safeUser.id,
+        username: safeUser.username,
+        action: 'LOGIN',
+        targetTeam: null,
+        payload: { ip: clientIp }
+      });
+      return sendJson(res, 200, { token, user: safeUser, dbMode: db.mode });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (url.pathname === '/api/auth/me' && req.method === 'GET') {
+    const auth = await authenticateAdminRequest(req);
+    if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+    return sendJson(res, 200, { user: auth.user, dbMode: db.mode });
+  }
+
+  // -------------------- PUBLIC / OVERLAY READ ROUTES --------------------
+  // SSE Stream endpoint (supports ?key=<OVERLAY_KEY> or Admin Bearer JWT)
+  if (url.pathname === '/api/stream' && req.method === 'GET') {
+    if (!(await checkReadAccess(req, url))) {
+      return sendJson(res, 401, { error: 'Valid overlay key or admin auth required' });
+    }
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
-      'Connection': 'keep-alive'
+      'Connection': 'keep-alive',
+      'X-Accel-Buffering': 'no'
     });
     res.write(`data: ${JSON.stringify({ type: 'init', data: store.getState() })}\n\n`);
     sseClients.add(res);
@@ -485,92 +686,343 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  // API: Sync Scoreboard from Python Vision Detector
-  if (url.pathname === '/api/scoreboard/sync' && req.method === 'POST') {
-    let body = '';
-    req.on('data', chunk => { body += chunk; });
-    req.on('end', () => {
-      try {
-        const payload = JSON.parse(body);
-        if (payload.resetEpoch !== undefined && payload.resetEpoch !== null && Number(payload.resetEpoch) !== store.resetEpoch) {
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          return res.end(JSON.stringify({
-            status: 'RESET_REQUIRED',
-            resetEpoch: store.resetEpoch,
-            teamsCount: store.teams.length
-          }));
-        }
-        const newState = store.syncScoreboard(payload);
-        broadcastState(newState);
+  if ((url.pathname === '/api/state' || url.pathname === '/api/match') && req.method === 'GET') {
+    if (!(await checkReadAccess(req, url))) {
+      return sendJson(res, 401, { error: 'Valid overlay key or admin auth required' });
+    }
+    return sendJson(res, 200, store.getState());
+  }
 
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
-          status: 'SYNCED',
-          resetEpoch: store.resetEpoch,
-          teamsCount: newState.leaderboard.length,
-          spectatedTeamName: newState.spectatorTeam?.name || null,
-          spectatedColor: newState.spectatorTeam?.colorName || null,
-          manualEliminatedColors: Array.from(store.manualEliminatedColors || [])
-        }));
+  if (url.pathname === '/api/leaderboard' && req.method === 'GET') {
+    if (!(await checkReadAccess(req, url))) {
+      return sendJson(res, 401, { error: 'Valid overlay key or admin auth required' });
+    }
+    return sendJson(res, 200, { leaderboard: store.teams });
+  }
 
-        // Async debounced fallback write AFTER WebSocket broadcast & HTTP reply
-        writeLiveStateFiles(newState, false);
-      } catch (err) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: err.message }));
+  // -------------------- VISION INGEST ROUTES (X-Vision-Key Required) --------------------
+  if ((url.pathname === '/api/scoreboard/sync' || url.pathname === '/api/spectator/active') && req.method === 'POST') {
+    if (!checkVisionKeyRequest(req)) {
+      return sendJson(res, 403, { error: 'Forbidden: Invalid or missing X-Vision-Key header' });
+    }
+    try {
+      const payload = await readJsonBody(req);
+      if (url.pathname === '/api/spectator/active' && payload && !payload.hpOnly) {
+        payload.hpOnly = true;
       }
-    });
+      if (payload.resetEpoch !== undefined && payload.resetEpoch !== null && Number(payload.resetEpoch) !== store.resetEpoch) {
+        return sendJson(res, 200, {
+          status: 'RESET_REQUIRED',
+          resetEpoch: store.resetEpoch,
+          teamsCount: store.teams.length
+        });
+      }
+      const newState = store.syncScoreboard(payload);
+      broadcastState(newState);
+
+      sendJson(res, 200, {
+        status: 'SYNCED',
+        resetEpoch: store.resetEpoch,
+        teamsCount: newState.leaderboard.length,
+        spectatedTeamName: newState.spectatorTeam?.name || null,
+        spectatedColor: newState.spectatorTeam?.colorName || null,
+        manualEliminatedColors: Array.from(store.manualEliminatedColors || [])
+      });
+
+      writeLiveStateFiles(newState, false);
+    } catch (err) {
+      sendJson(res, 400, { error: err.message });
+    }
     return;
   }
 
   // API: Multi-stream ready barrier so parallel vision engines start frame-0 together
   if (url.pathname === '/api/streams/barrier' && req.method === 'POST') {
-    let body = '';
-    req.on('data', chunk => { body += chunk; });
-    req.on('end', () => {
-      try {
-        const payload = body ? JSON.parse(body) : {};
-        const key = String(payload.key || 'default');
-        if (payload.reset) {
-          streamBarriers.delete(key);
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          return res.end(JSON.stringify({ reset: true, ready: false, arrived: 0 }));
-        }
-
-        const expected = Math.max(1, Number(payload.expected) || 1);
-        const streamId = String(payload.streamId || 'default');
-        const now = Date.now();
-        let entry = streamBarriers.get(key);
-        if (!entry) {
-          entry = new Map();
-          streamBarriers.set(key, entry);
-        }
-        // Drop stale registrations older than 30s so restarted runs never use old check-ins
-        for (const [id, ts] of entry.entries()) {
-          if (now - ts > 30000) entry.delete(id);
-        }
-        entry.set(streamId, now);
-
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
-          ready: entry.size >= expected,
-          arrived: entry.size,
-          expected
-        }));
-      } catch (err) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: err.message }));
+    if (!checkVisionKeyRequest(req)) {
+      return sendJson(res, 403, { error: 'Forbidden: Invalid or missing X-Vision-Key header' });
+    }
+    try {
+      const payload = await readJsonBody(req);
+      const key = String(payload.key || 'default');
+      if (payload.reset) {
+        streamBarriers.delete(key);
+        return sendJson(res, 200, { reset: true, ready: false, arrived: 0 });
       }
+
+      const expected = Math.max(1, Number(payload.expected) || 1);
+      const streamId = String(payload.streamId || 'default');
+      const now = Date.now();
+      let entry = streamBarriers.get(key);
+      if (!entry) {
+        entry = new Map();
+        streamBarriers.set(key, entry);
+      }
+      for (const [id, ts] of entry.entries()) {
+        if (now - ts > 30000) entry.delete(id);
+      }
+      entry.set(streamId, now);
+
+      return sendJson(res, 200, {
+        ready: entry.size >= expected,
+        arrived: entry.size,
+        expected
+      });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  // -------------------- ADMIN LEADERBOARD ACTIONS --------------------
+  if (url.pathname === '/api/admin/kill' && req.method === 'POST') {
+    const auth = await authenticateAdminRequest(req);
+    if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+    try {
+      const { teamKey, delta } = await readJsonBody(req);
+      const result = store.applyKillDelta(teamKey, delta);
+      broadcastState(result.state);
+      writeLiveStateFiles(result.state, true);
+      await db.logAdminAudit({
+        userId: auth.user.id,
+        username: auth.user.username,
+        action: 'KILL_DELTA',
+        targetTeam: result.teamKey,
+        payload: { delta: Number(delta), override: result.override }
+      });
+      return sendJson(res, 200, { ok: true, teamKey: result.teamKey, override: result.override, state: result.state });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (url.pathname === '/api/admin/points' && req.method === 'POST') {
+    const auth = await authenticateAdminRequest(req);
+    if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+    try {
+      const { teamKey, delta } = await readJsonBody(req);
+      const result = store.applyPointsDelta(teamKey, delta);
+      broadcastState(result.state);
+      writeLiveStateFiles(result.state, true);
+      await db.logAdminAudit({
+        userId: auth.user.id,
+        username: auth.user.username,
+        action: 'POINTS_DELTA',
+        targetTeam: result.teamKey,
+        payload: { delta: Number(delta), override: result.override }
+      });
+      return sendJson(res, 200, { ok: true, teamKey: result.teamKey, override: result.override, state: result.state });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (url.pathname === '/api/admin/status' && req.method === 'POST') {
+    const auth = await authenticateAdminRequest(req);
+    if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+    try {
+      const { teamKey, forceDead } = await readJsonBody(req);
+      const result = store.setTeamStatusOverride(teamKey, Boolean(forceDead));
+      broadcastState(result.state);
+      writeLiveStateFiles(result.state, true);
+      await db.logAdminAudit({
+        userId: auth.user.id,
+        username: auth.user.username,
+        action: forceDead ? 'FORCE_DEAD' : 'RESTORE_TEAM',
+        targetTeam: result.teamKey,
+        payload: { forceDead: Boolean(forceDead), override: result.override }
+      });
+      return sendJson(res, 200, { ok: true, teamKey: result.teamKey, override: result.override, state: result.state });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (url.pathname === '/api/admin/clear-overrides' && req.method === 'POST') {
+    const auth = await authenticateAdminRequest(req);
+    if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+    const newState = store.clearAdminOverrides();
+    broadcastState(newState);
+    writeLiveStateFiles(newState, true);
+    await db.logAdminAudit({
+      userId: auth.user.id,
+      username: auth.user.username,
+      action: 'CLEAR_OVERRIDES',
+      targetTeam: null,
+      payload: {}
     });
-    return;
+    return sendJson(res, 200, { ok: true, state: newState });
+  }
+
+  if (url.pathname === '/api/admin/reset-match' && req.method === 'POST') {
+    const auth = await authenticateAdminRequest(req);
+    if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+    const newState = store.reset();
+    streamBarriers.clear();
+    broadcastState(newState);
+    writeLiveStateFiles(newState, true);
+    await db.logAdminAudit({
+      userId: auth.user.id,
+      username: auth.user.username,
+      action: 'RESET_MATCH',
+      targetTeam: null,
+      payload: { resetEpoch: store.resetEpoch }
+    });
+    return sendJson(res, 200, { ok: true, resetEpoch: store.resetEpoch, state: newState });
+  }
+
+  if (url.pathname === '/api/admin/overlay-key' && req.method === 'GET') {
+    const auth = await authenticateAdminRequest(req);
+    if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+    if (auth.user.role !== 'SUPER_ADMIN') return sendJson(res, 403, { error: 'SUPER_ADMIN role required' });
+    return sendJson(res, 200, { overlayKey: getOverlayKey() });
+  }
+
+  if (url.pathname === '/api/admin/overlay-key' && req.method === 'POST') {
+    const auth = await authenticateAdminRequest(req);
+    if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+    if (auth.user.role !== 'SUPER_ADMIN') return sendJson(res, 403, { error: 'SUPER_ADMIN role required' });
+    try {
+      const body = await readJsonBody(req);
+      const nextKey = String(body.overlayKey ?? '').trim();
+      if (nextKey.length > 128) {
+        return sendJson(res, 400, { error: 'Overlay key must be 128 characters or fewer' });
+      }
+      process.env.OVERLAY_KEY = nextKey;
+      await db.saveTournamentState('overlay_settings', {
+        overlayKey: nextKey,
+        updatedBy: auth.user.username,
+        updatedAt: new Date().toISOString()
+      });
+
+      const envPath = path.join(__dirname, '.env');
+      if (!process.env.SKIP_ENV_FILE_WRITE && fs.existsSync(envPath)) {
+        try {
+          const rawEnv = fs.readFileSync(envPath, 'utf8');
+          const escapedLine = `OVERLAY_KEY=${nextKey}`;
+          const hasLine = /^OVERLAY_KEY=.*$/m.test(rawEnv);
+          const nextEnv = hasLine
+            ? rawEnv.replace(/^OVERLAY_KEY=.*$/m, escapedLine)
+            : `${rawEnv.replace(/\s*$/, '')}\n${escapedLine}\n`;
+          fs.writeFileSync(envPath, nextEnv, 'utf8');
+        } catch (err) {
+          console.warn('[Server] Could not update OVERLAY_KEY in .env:', err.message);
+        }
+      }
+
+      await db.logAdminAudit({
+        userId: auth.user.id,
+        username: auth.user.username,
+        action: 'UPDATE_OVERLAY_KEY',
+        targetTeam: null,
+        payload: { enabled: Boolean(nextKey), keyLength: nextKey.length }
+      });
+      return sendJson(res, 200, { ok: true, overlayKey: nextKey });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  // -------------------- SUPER_ADMIN USER & AUDIT ROUTES --------------------
+  if (url.pathname === '/api/admin/users' && req.method === 'GET') {
+    const auth = await authenticateAdminRequest(req);
+    if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+    if (auth.user.role !== 'SUPER_ADMIN') return sendJson(res, 403, { error: 'SUPER_ADMIN role required' });
+    try {
+      const users = await db.listUsers();
+      return sendJson(res, 200, { users, dbMode: db.mode });
+    } catch (err) {
+      return sendJson(res, 500, { error: err.message });
+    }
+  }
+
+  if (url.pathname === '/api/admin/users' && req.method === 'POST') {
+    const auth = await authenticateAdminRequest(req);
+    if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+    if (auth.user.role !== 'SUPER_ADMIN') return sendJson(res, 403, { error: 'SUPER_ADMIN role required' });
+    try {
+      const { username, password, role } = await readJsonBody(req);
+      if (!username || !password || String(password).length < 6) {
+        return sendJson(res, 400, { error: 'Username and password (min 6 chars) are required' });
+      }
+      const passwordHash = await bcrypt.hash(String(password), 10);
+      const created = await db.createAdminUser({
+        username,
+        passwordHash,
+        role: role === 'SUPER_ADMIN' ? 'SUPER_ADMIN' : 'ADMIN'
+      });
+      await db.logAdminAudit({
+        userId: auth.user.id,
+        username: auth.user.username,
+        action: 'CREATE_USER',
+        targetTeam: null,
+        payload: { createdUserId: created.id, createdUsername: created.username, role: created.role }
+      });
+      return sendJson(res, 201, { user: created });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (url.pathname.startsWith('/api/admin/users/') && req.method === 'PATCH') {
+    const auth = await authenticateAdminRequest(req);
+    if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+    if (auth.user.role !== 'SUPER_ADMIN') return sendJson(res, 403, { error: 'SUPER_ADMIN role required' });
+    const targetId = Number(url.pathname.slice('/api/admin/users/'.length));
+    if (!Number.isFinite(targetId)) return sendJson(res, 400, { error: 'Invalid user ID' });
+    if (targetId === auth.user.id) {
+      const previewBody = await readJsonBody(req);
+      if (previewBody.is_active === false) {
+        return sendJson(res, 400, { error: 'Cannot disable your own active SUPER_ADMIN account' });
+      }
+      try {
+        const passwordHash = previewBody.password ? await bcrypt.hash(String(previewBody.password), 10) : undefined;
+        const updated = await db.updateAdminUser(targetId, { passwordHash });
+        return sendJson(res, 200, { user: updated });
+      } catch (err) {
+        return sendJson(res, 400, { error: err.message });
+      }
+    }
+    try {
+      const body = await readJsonBody(req);
+      const passwordHash = body.password && String(body.password).length >= 6
+        ? await bcrypt.hash(String(body.password), 10)
+        : undefined;
+      const updated = await db.updateAdminUser(targetId, {
+        ...(typeof body.is_active === 'boolean' ? { is_active: body.is_active } : {}),
+        ...(passwordHash ? { passwordHash } : {})
+      });
+      if (!updated) return sendJson(res, 404, { error: 'User not found' });
+      await db.logAdminAudit({
+        userId: auth.user.id,
+        username: auth.user.username,
+        action: typeof body.is_active === 'boolean'
+          ? (body.is_active ? 'ENABLE_USER' : 'DISABLE_USER')
+          : 'RESET_USER_PASSWORD',
+        targetTeam: null,
+        payload: { targetUserId: updated.id, targetUsername: updated.username, is_active: updated.is_active }
+      });
+      return sendJson(res, 200, { user: updated });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (url.pathname === '/api/admin/audit' && req.method === 'GET') {
+    const auth = await authenticateAdminRequest(req);
+    if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+    try {
+      const limit = Number(url.searchParams.get('limit') || 50);
+      const logs = await db.getRecentAuditLogs(limit);
+      return sendJson(res, 200, { logs });
+    } catch (err) {
+      return sendJson(res, 500, { error: err.message });
+    }
   }
 
   // API: Serve team logo image files referenced by vision-engine/roster_input/ files
   if (url.pathname === '/api/roster/logo' && req.method === 'GET') {
     const target = resolveRosterLogoPath(url.searchParams.get('file'));
     if (!target) {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ error: 'Logo file not found' }));
+      return sendJson(res, 404, { error: 'Logo file not found' });
     }
     try {
       const data = fs.readFileSync(target);
@@ -581,97 +1033,369 @@ const server = http.createServer((req, res) => {
       });
       return res.end(data);
     } catch {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ error: 'Failed to read logo file' }));
+      return sendJson(res, 500, { error: 'Failed to read logo file' });
     }
   }
 
   // API: Lobby 12-team & player roster mapping (backed by config/team_names.json)
-  if ((url.pathname === '/api/roster/colors' || url.pathname === '/api/roster/players') && req.method === 'GET') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ teamNames: store.teamNameMap, configPath: 'config/team_names.json' }));
+  if ((url.pathname === '/api/roster/colors' || url.pathname === '/api/roster/players' || url.pathname === '/api/color-teams') && req.method === 'GET') {
+    return sendJson(res, 200, { teamNames: store.teamNameMap, configPath: 'config/team_names.json' });
   }
 
-  if ((url.pathname === '/api/roster/colors' || url.pathname === '/api/roster/players') && req.method === 'POST') {
-    let body = '';
-    req.on('data', chunk => { body += chunk; });
-    req.on('end', () => {
-      try {
-        const payload = body ? JSON.parse(body) : {};
-        const newState = store.setRosterPlayers(payload);
-        saveTeamNamesConfig();
-        broadcastState(newState);
-        writeLiveStateFiles(newState, true);
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ status: 'SAVED', count: Object.keys(store.teamNameMap).length, teamNames: store.teamNameMap }));
-      } catch (err) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: err.message }));
+  if ((url.pathname === '/api/roster/colors' || url.pathname === '/api/roster/players' || url.pathname === '/api/color-teams') && req.method === 'POST') {
+    const hasVision = checkVisionKeyRequest(req) && Boolean(req.headers['x-vision-key']);
+    let adminUser = null;
+    if (!hasVision) {
+      const auth = await authenticateAdminRequest(req);
+      if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+      adminUser = auth.user;
+    }
+    try {
+      const payload = await readJsonBody(req);
+      const newState = store.setRosterPlayers(payload);
+      saveTeamNamesConfig();
+      broadcastState(newState);
+      broadcastTournament(tournamentStore.getState(store.teamNameMap));
+      writeLiveStateFiles(newState, true);
+      if (adminUser) {
+        await db.logAdminAudit({
+          userId: adminUser.id,
+          username: adminUser.username,
+          action: 'UPDATE_TEAM_ROSTERS',
+          targetTeam: null,
+          payload: { count: Object.keys(store.teamNameMap).length }
+        });
       }
-    });
-    return;
-  }
-
-  // API: Get Current Leaderboard
-  if (url.pathname === '/api/leaderboard' && req.method === 'GET') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ leaderboard: store.teams }));
-  }
-
-  // API: Get Match Info & Standings
-  if (url.pathname === '/api/match' && req.method === 'GET') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify(store.getState()));
+      return sendJson(res, 200, { status: 'SAVED', count: Object.keys(store.teamNameMap).length, teamNames: store.teamNameMap });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
   }
 
   // API: Points Format configuration
   if (url.pathname === '/api/points/format' && req.method === 'GET') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ pointsConfig: store.pointsConfig }));
+    return sendJson(res, 200, { pointsConfig: store.pointsConfig });
   }
 
-  // API: Manually eliminate (mark dead) a team on the leaderboard
+  // API: Manually eliminate (mark dead) a team — requires Admin JWT or Vision key
   if ((url.pathname === '/api/team/eliminate' || url.pathname === '/api/team/dead') && req.method === 'POST') {
-    let body = '';
-    req.on('data', chunk => { body += chunk; });
-    req.on('end', () => {
-      try {
-        const payload = body ? JSON.parse(body) : {};
-        const newState = store.eliminateTeam(payload);
-        broadcastState(newState);
-        writeLiveStateFiles(newState, true);
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ status: 'ELIMINATED', state: newState }));
-      } catch (err) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: err.message }));
+    const hasVision = checkVisionKeyRequest(req) && Boolean(req.headers['x-vision-key']);
+    let adminUser = null;
+    if (!hasVision) {
+      const auth = await authenticateAdminRequest(req);
+      if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+      adminUser = auth.user;
+    }
+    try {
+      const payload = await readJsonBody(req);
+      const newState = store.eliminateTeam(payload);
+      broadcastState(newState);
+      writeLiveStateFiles(newState, true);
+      if (adminUser) {
+        await db.logAdminAudit({
+          userId: adminUser.id,
+          username: adminUser.username,
+          action: 'FORCE_DEAD',
+          targetTeam: String(payload.colorName || payload.teamId || ''),
+          payload
+        });
       }
-    });
-    return;
+      return sendJson(res, 200, { status: 'ELIMINATED', state: newState });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
   }
 
-  // API: Reset Match
+  // API: Reset Match — requires Admin JWT or Vision Key (prevents public Funnel resets)
   if (url.pathname === '/api/match/reset' && req.method === 'POST') {
+    const hasVision = checkVisionKeyRequest(req) && Boolean(req.headers['x-vision-key']);
+    let adminUser = null;
+    if (!hasVision) {
+      const auth = await authenticateAdminRequest(req);
+      if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+      adminUser = auth.user;
+    }
     const newState = store.reset();
     streamBarriers.clear();
     broadcastState(newState);
     writeLiveStateFiles(newState, true);
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ success: true, message: 'Match reset', resetEpoch: store.resetEpoch, state: newState }));
+    if (adminUser) {
+      await db.logAdminAudit({
+        userId: adminUser.id,
+        username: adminUser.username,
+        action: 'RESET_MATCH',
+        targetTeam: null,
+        payload: { resetEpoch: store.resetEpoch }
+      });
+    }
+    return sendJson(res, 200, { success: true, message: 'Match reset', resetEpoch: store.resetEpoch, state: newState });
   }
 
-  // API: Display-only Top-Bar Timer control (start/reset/toggle via one-shot SSE event, never stored)
+  // API: Display-only Top-Bar Timer control (requires Admin JWT)
   if ((url.pathname === '/api/timer/start' || url.pathname === '/api/timer/reset' || url.pathname === '/api/timer/toggle') && req.method === 'POST') {
+    const hasVision = checkVisionKeyRequest(req) && Boolean(req.headers['x-vision-key']);
+    if (!hasVision) {
+      const auth = await authenticateAdminRequest(req);
+      if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+    }
     const action = url.pathname.split('/').pop();
     broadcastSseEvent('timer', { action });
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ ok: true, action, clients: sseClients.size }));
+    return sendJson(res, 200, { ok: true, action, clients: sseClients.size });
+  }
+
+  // -------------------- TOURNAMENT CUMULATIVE LEADERBOARD, SCHEDULE & MEDIA --------------------
+  if (url.pathname === '/api/tournament/state' && req.method === 'GET') {
+    if (!(await checkReadAccess(req, url))) {
+      return sendJson(res, 401, { error: 'Valid overlay key or admin auth required' });
+    }
+    return sendJson(res, 200, {
+      ...tournamentStore.getState(store.teamNameMap),
+      availableLogos: listAvailableLogos()
+    });
+  }
+
+  if (url.pathname === '/api/admin/leaderboard/commit-match' && req.method === 'POST') {
+    const auth = await authenticateAdminRequest(req);
+    if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+    try {
+      const body = await readJsonBody(req);
+      const liveTeams = Array.isArray(body.teams) && body.teams.length > 0 ? body.teams : store.teams;
+      const result = await tournamentStore.commitMatch({
+        liveTeams,
+        teamNameMap: store.teamNameMap,
+        matchNumber: body.matchNumber,
+        matchLabel: body.matchLabel,
+        applyWinnerToSchedule: body.applyWinnerToSchedule !== false
+      });
+
+      if (body.resetLiveMatch) {
+        const nextLiveState = store.reset();
+        streamBarriers.clear();
+        broadcastState(nextLiveState);
+        broadcastSseEvent('match_reset', {
+          resetEpoch: store.resetEpoch,
+          state: nextLiveState
+        });
+        writeLiveStateFiles(nextLiveState, true);
+      }
+
+      broadcastTournament(result.state);
+      await db.logAdminAudit({
+        userId: auth.user.id,
+        username: auth.user.username,
+        action: 'COMMIT_MATCH',
+        targetTeam: result.matchRecord?.winnerColorName || null,
+        payload: {
+          matchNumber: result.matchRecord?.matchNumber,
+          matchLabel: result.matchRecord?.matchLabel,
+          winnerName: result.matchRecord?.winnerName,
+          resetLiveMatch: Boolean(body.resetLiveMatch)
+        }
+      });
+      return sendJson(res, 200, {
+        success: true,
+        matchRecord: result.matchRecord,
+        updatedFixture: result.updatedFixture,
+        ...result.state,
+        availableLogos: listAvailableLogos()
+      });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (url.pathname === '/api/admin/leaderboard/update' && req.method === 'POST') {
+    const auth = await authenticateAdminRequest(req);
+    if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+    try {
+      const body = await readJsonBody(req);
+      const nextTournament = await tournamentStore.updateLeaderboardMeta(body, store.teamNameMap);
+      broadcastTournament(nextTournament);
+      await db.logAdminAudit({
+        userId: auth.user.id,
+        username: auth.user.username,
+        action: 'UPDATE_STANDINGS',
+        targetTeam: null,
+        payload: { hasHeader: Boolean(body.header), hasManualEdits: Boolean(body.cumulativeByColor) }
+      });
+      return sendJson(res, 200, {
+        success: true,
+        ...nextTournament,
+        availableLogos: listAvailableLogos()
+      });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (url.pathname === '/api/admin/leaderboard/extract-final' && req.method === 'POST') {
+    const auth = await authenticateAdminRequest(req);
+    if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+    try {
+      const body = await readJsonBody(req);
+      const result = await tournamentStore.extractFinalStandings(
+        {
+          confirm: body.confirm === true,
+          resetAfter: body.resetAfter !== false,
+          titleOverride: body.title
+        },
+        store.teamNameMap
+      );
+      broadcastTournament(result.state);
+      await db.logAdminAudit({
+        userId: auth.user.id,
+        username: auth.user.username,
+        action: 'EXTRACT_FINAL_STANDINGS',
+        targetTeam: result.extracted?.winnerName || null,
+        payload: {
+          extractedId: result.extracted?.id,
+          gamesBanked: result.extracted?.gamesBanked,
+          resetAfter: body.resetAfter !== false
+        }
+      });
+      return sendJson(res, 200, {
+        success: true,
+        extracted: result.extracted,
+        ...result.state,
+        availableLogos: listAvailableLogos()
+      });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (url.pathname === '/api/admin/schedule' && req.method === 'POST') {
+    const auth = await authenticateAdminRequest(req);
+    if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+    try {
+      const body = await readJsonBody(req);
+      const nextTournament = await tournamentStore.updateSchedule(body, store.teamNameMap);
+      broadcastTournament(nextTournament);
+      await db.logAdminAudit({
+        userId: auth.user.id,
+        username: auth.user.username,
+        action: 'UPDATE_SCHEDULE',
+        targetTeam: null,
+        payload: {
+          totalMatches: nextTournament.schedule?.totalMatches,
+          clipMode: nextTournament.schedule?.highlightConfig?.mode
+        }
+      });
+      return sendJson(res, 200, {
+        success: true,
+        ...nextTournament,
+        availableLogos: listAvailableLogos()
+      });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (url.pathname === '/api/admin/schedule/apply-winner' && req.method === 'POST') {
+    const auth = await authenticateAdminRequest(req);
+    if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+    try {
+      const body = await readJsonBody(req);
+      const result = await tournamentStore.applyWinnerToFixture(body, store.teamNameMap);
+      broadcastTournament(result.state);
+      await db.logAdminAudit({
+        userId: auth.user.id,
+        username: auth.user.username,
+        action: 'APPLY_MATCH_WINNER',
+        targetTeam: result.updatedFixture?.winnerName || null,
+        payload: { matchNumber: body.matchNumber, winnerTeamKey: body.winnerTeamKey }
+      });
+      return sendJson(res, 200, {
+        success: true,
+        updatedFixture: result.updatedFixture,
+        ...result.state,
+        availableLogos: listAvailableLogos()
+      });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (url.pathname === '/api/media/upload' && req.method === 'POST') {
+    const auth = await authenticateAdminRequest(req);
+    if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+    const rawName = decodeURIComponent(String(req.headers['x-file-name'] || url.searchParams.get('filename') || 'clip.mp4'));
+    const ext = path.extname(rawName).toLowerCase() || '.mp4';
+    if (!ALLOWED_MEDIA_EXTS.has(ext)) {
+      return sendJson(res, 400, { error: `Unsupported media file extension: ${ext}` });
+    }
+    const maxBytes = 150 * 1024 * 1024;
+    const baseName = path.basename(rawName, ext).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48) || 'media';
+    const savedName = `${Date.now()}_${baseName}${ext}`;
+    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+    const destPath = path.join(UPLOADS_DIR, savedName);
+
+    try {
+      await new Promise((resolve, reject) => {
+        let total = 0;
+        let failed = false;
+        const ws = fs.createWriteStream(destPath);
+        req.on('data', (chunk) => {
+          total += chunk.length;
+          if (total > maxBytes) {
+            failed = true;
+            ws.destroy();
+            req.destroy();
+            try { fs.unlinkSync(destPath); } catch {}
+            reject(new Error('File exceeds 150 MB limit'));
+            return;
+          }
+          ws.write(chunk);
+        });
+        req.on('end', () => {
+          if (!failed) {
+            ws.end(() => resolve());
+          }
+        });
+        req.on('error', (err) => {
+          ws.destroy();
+          try { fs.unlinkSync(destPath); } catch {}
+          reject(err);
+        });
+      });
+
+      const stats = fs.statSync(destPath);
+      const fileUrl = `/uploads/${encodeURIComponent(savedName)}`;
+      await db.logAdminAudit({
+        userId: auth.user.id,
+        username: auth.user.username,
+        action: 'UPLOAD_MEDIA',
+        targetTeam: null,
+        payload: { filename: savedName, size: stats.size }
+      });
+      return sendJson(res, 201, {
+        success: true,
+        url: fileUrl,
+        filename: savedName,
+        size: stats.size,
+        mimeType: MIME_TYPES[ext] || 'application/octet-stream'
+      });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (url.pathname.startsWith('/uploads/') && req.method === 'GET') {
+    const rel = decodeURIComponent(url.pathname.slice('/uploads/'.length));
+    const resolved = path.resolve(UPLOADS_DIR, rel);
+    const relCheck = path.relative(UPLOADS_DIR, resolved);
+    if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
+      return sendJson(res, 403, { error: 'Forbidden' });
+    }
+    if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+      return serveMediaWithRange(req, res, resolved);
+    }
+    return sendJson(res, 404, { error: 'Uploaded media not found' });
   }
 
   // Health endpoint
   if (url.pathname === '/health') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ status: 'ONLINE', port: PORT }));
+    return sendJson(res, 200, { status: 'ONLINE', port: PORT, dbMode: db.mode });
   }
 
   // Serve static HTML overlays (e.g. /overlays/topbar.html for OBS Browser Source)
@@ -716,8 +1440,16 @@ const server = http.createServer((req, res) => {
   res.end(JSON.stringify({ error: 'Endpoint not found' }));
 });
 
-// Handle WebSocket Upgrades
-server.on('upgrade', (req, socket, head) => {
+// Handle WebSocket Upgrades (enforce OVERLAY_KEY or Admin JWT if OVERLAY_KEY is configured)
+server.on('upgrade', async (req, socket, head) => {
+  try {
+    const wsUrl = new URL(req.url, `http://${req.headers.host || 'localhost:' + PORT}`);
+    if (!(await checkReadAccess(req, wsUrl))) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+  } catch {}
   handleWsUpgrade(req, socket, head);
 });
 
@@ -728,28 +1460,51 @@ const teamNamesWatchTimer = setInterval(() => {
 }, 1500);
 if (typeof teamNamesWatchTimer.unref === 'function') teamNamesWatchTimer.unref();
 
-server.listen(PORT, '0.0.0.0', () => {
-  writeLiveStateFiles(store.getState(), true);
-  console.log(`====================================================`);
-  console.log(` Free Fire Live Leaderboard Server (In-Memory Engine)`);
-  console.log(` Port:           ${PORT}`);
-  console.log(` Leaderboard:    http://localhost:${PORT}/`);
-  console.log(` OBS Overlay:    http://localhost:${PORT}/#/overlay`);
-  console.log(` Health Bar HUD: http://localhost:${PORT}/healthbar/`);
-  console.log(` Top-4 HUD:      http://localhost:${PORT}/top4/`);
-  console.log(` Top-Bar HUD:    http://localhost:${PORT}/overlays/topbar.html`);
-  console.log(` Referee Console:http://localhost:${PORT}/#/referee`);
-  console.log(` Scoreboard Sync:POST http://localhost:${PORT}/api/scoreboard/sync`);
-  console.log(` WebSocket:      ws://localhost:${PORT}`);
-  for (const [ifName, ifaces] of Object.entries(os.networkInterfaces())) {
-    for (const iface of ifaces || []) {
-      if (iface.family === 'IPv4' && !iface.internal) {
-        const tag = ifName.toLowerCase().includes('tailscale') || iface.address.startsWith('100.')
-          ? 'TAILSCALE'
-          : 'LAN';
-        console.log(` [${tag}] Share Base:  http://${iface.address}:${PORT} (all 4 UIs)`);
+async function startServer() {
+  try {
+    await db.init();
+    if (!process.env.SKIP_DB_OVERLAY_KEY_LOAD) {
+      const savedOverlaySettings = await db.getTournamentState('overlay_settings');
+      if (savedOverlaySettings && typeof savedOverlaySettings.overlayKey === 'string') {
+        process.env.OVERLAY_KEY = savedOverlaySettings.overlayKey.trim();
       }
     }
+    await tournamentStore.init(db, store.teamNameMap);
+  } catch (err) {
+    console.error('[DB Fatal Startup Error]', err.message);
+    process.exit(1);
   }
-  console.log(`====================================================`);
-});
+
+  server.listen(PORT, '0.0.0.0', () => {
+    writeLiveStateFiles(store.getState(), true);
+    const keySuffix = process.env.OVERLAY_KEY ? `&key=${encodeURIComponent(process.env.OVERLAY_KEY)}` : '';
+    const keyQuery = process.env.OVERLAY_KEY ? `?key=${encodeURIComponent(process.env.OVERLAY_KEY)}` : '';
+    console.log(`====================================================`);
+    console.log(` Free Fire Live Leaderboard Server (${db.mode})`);
+    console.log(` Port:            ${PORT}`);
+    console.log(` Dashboard:       http://localhost:${PORT}/${keyQuery}`);
+    console.log(` OBS Overlay:     http://localhost:${PORT}/?obs=1${keySuffix}`);
+    console.log(` OBS Standings:   http://localhost:${PORT}/?view=standings${keySuffix}`);
+    console.log(` OBS Schedule:    http://localhost:${PORT}/?view=schedule${keySuffix}`);
+    console.log(` Admin Console:   http://localhost:${PORT}/admin`);
+    console.log(` Health Bar HUD:  http://localhost:${PORT}/healthbar/${keyQuery}`);
+    console.log(` Top-4 HUD:       http://localhost:${PORT}/top4/${keyQuery}`);
+    console.log(` Top-Bar HUD:     http://localhost:${PORT}/overlays/topbar.html`);
+    console.log(` Active Player:   http://localhost:${PORT}/overlays/active_player.html${keyQuery}`);
+    console.log(` Scoreboard Sync: POST http://localhost:${PORT}/api/scoreboard/sync (X-Vision-Key)`);
+    console.log(` WebSocket:       ws://localhost:${PORT}${keyQuery}`);
+    for (const [ifName, ifaces] of Object.entries(os.networkInterfaces())) {
+      for (const iface of ifaces || []) {
+        if (iface.family === 'IPv4' && !iface.internal) {
+          const tag = ifName.toLowerCase().includes('tailscale') || iface.address.startsWith('100.')
+            ? 'TAILSCALE'
+            : 'LAN';
+          console.log(` [${tag}] Share Base:  http://${iface.address}:${PORT}`);
+        }
+      }
+    }
+    console.log(`====================================================`);
+  });
+}
+
+startServer();

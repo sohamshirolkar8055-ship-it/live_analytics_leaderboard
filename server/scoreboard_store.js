@@ -1,6 +1,13 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_POINTS_CONFIG
 } from './points_format.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ADMIN_OVERRIDES_PATH = path.join(__dirname, 'admin_overrides.json');
 
 /**
  * In-Memory Live Scoreboard Store
@@ -34,6 +41,7 @@ export class ScoreboardStore {
     this.lastSyncTime = null;
     this.spectatorHp = null;
     this.spectatorTeam = null;
+    this.activePlayer = null;
     this.teamNameMap = {};
     this.pointsConfig = {
       ...DEFAULT_POINTS_CONFIG,
@@ -42,9 +50,42 @@ export class ScoreboardStore {
     this.eliminationPlacementByColor = new Map();
     this.manualEliminatedColors = new Set();
     this.manualEliminatedIds = new Set();
+    this.adminOverrides = this._loadAdminOverrides(); // colorName -> { killDelta, pointsDelta, forceDead }
+    for (const [colKey, ov] of Object.entries(this.adminOverrides)) {
+      if (ov && ov.forceDead === true) {
+        this.manualEliminatedColors.add(colKey);
+      }
+    }
     this.resetEpoch = 0;
     this.teams = this._buildDefaultTeams();
     this._recomputeStandings(this.teams);
+  }
+
+  _loadAdminOverrides() {
+    try {
+      if (!fs.existsSync(ADMIN_OVERRIDES_PATH)) return {};
+      const parsed = JSON.parse(fs.readFileSync(ADMIN_OVERRIDES_PATH, 'utf8'));
+      if (!parsed || typeof parsed !== 'object') return {};
+      const clean = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        const key = String(k || '').trim().toUpperCase();
+        if (!key || !v || typeof v !== 'object') continue;
+        clean[key] = {
+          killDelta: Number(v.killDelta || 0) || 0,
+          pointsDelta: Number(v.pointsDelta || 0) || 0,
+          ...(typeof v.forceDead === 'boolean' ? { forceDead: v.forceDead } : {})
+        };
+      }
+      return clean;
+    } catch {
+      return {};
+    }
+  }
+
+  _saveAdminOverrides() {
+    try {
+      fs.writeFileSync(ADMIN_OVERRIDES_PATH, JSON.stringify(this.adminOverrides, null, 2), 'utf8');
+    } catch {}
   }
 
   _buildDefaultTeams() {
@@ -65,10 +106,15 @@ export class ScoreboardStore {
         default_rank: idx + 1,
         color: slot.color,
         colorName: slot.colorName,
+        visionKills: 0,
+        killDelta: 0,
         kills: 0,
         elims: 0,
+        bonusPoints: 0,
+        visionAlive: 4,
         alive: 4,
         eliminated: false,
+        forceDead: false,
         locked: false,
         isVisible: false,
         totalPlayers: 4,
@@ -94,12 +140,67 @@ export class ScoreboardStore {
     this.eliminationPlacementByColor.clear();
     this.manualEliminatedColors.clear();
     this.manualEliminatedIds.clear();
+    this.adminOverrides = {};
+    this._saveAdminOverrides();
     this.history = [];
     this.status = 'WAITING_FOR_FEED';
     this.lastSyncTime = null;
     this.spectatorHp = null;
     this.spectatorTeam = null;
+    this.activePlayer = null;
     this.teams = this._buildDefaultTeams();
+    return this._recomputeStandings(this.teams);
+  }
+
+  _resolveOverrideKey(teamKey) {
+    const colKey = this._resolveColorSlotKey(teamKey) || String(teamKey || '').trim().toUpperCase();
+    if (!colKey) throw new Error('Invalid teamKey');
+    return colKey;
+  }
+
+  applyKillDelta(teamKey, delta) {
+    const colKey = this._resolveOverrideKey(teamKey);
+    const numDelta = Number(delta);
+    if (!Number.isFinite(numDelta) || numDelta === 0) throw new Error('Kill delta must be a non-zero number');
+    const cur = this.adminOverrides[colKey] || { killDelta: 0, pointsDelta: 0 };
+    const next = { ...cur, killDelta: (Number(cur.killDelta) || 0) + numDelta };
+    this.adminOverrides[colKey] = next;
+    this._saveAdminOverrides();
+    return { teamKey: colKey, override: next, state: this._recomputeStandings(this.teams) };
+  }
+
+  applyPointsDelta(teamKey, delta) {
+    const colKey = this._resolveOverrideKey(teamKey);
+    const numDelta = Number(delta);
+    if (!Number.isFinite(numDelta) || numDelta === 0) throw new Error('Points delta must be a non-zero number');
+    const cur = this.adminOverrides[colKey] || { killDelta: 0, pointsDelta: 0 };
+    const next = { ...cur, pointsDelta: Math.round(((Number(cur.pointsDelta) || 0) + numDelta) * 100) / 100 };
+    this.adminOverrides[colKey] = next;
+    this._saveAdminOverrides();
+    return { teamKey: colKey, override: next, state: this._recomputeStandings(this.teams) };
+  }
+
+  setTeamStatusOverride(teamKey, forceDead) {
+    const colKey = this._resolveOverrideKey(teamKey);
+    const cur = this.adminOverrides[colKey] || { killDelta: 0, pointsDelta: 0 };
+    const next = { ...cur, forceDead: Boolean(forceDead) };
+    if (forceDead) {
+      this.manualEliminatedColors.add(colKey);
+    } else {
+      this.manualEliminatedColors.delete(colKey);
+      this.eliminationPlacementByColor.delete(colKey);
+    }
+    this.adminOverrides[colKey] = next;
+    this._saveAdminOverrides();
+    return { teamKey: colKey, override: next, state: this._recomputeStandings(this.teams) };
+  }
+
+  clearAdminOverrides() {
+    this.adminOverrides = {};
+    this.manualEliminatedColors.clear();
+    this.manualEliminatedIds.clear();
+    this.eliminationPlacementByColor.clear();
+    this._saveAdminOverrides();
     return this._recomputeStandings(this.teams);
   }
 
@@ -355,10 +456,15 @@ export class ScoreboardStore {
       ...(resolved.logo || rawTeam.logo ? { logo: resolved.logo || rawTeam.logo } : {}),
       color: rawTeam.color || '#00E5FF',
       colorName,
+      visionKills: computedKills,
+      killDelta: 0,
       kills: computedKills,
       elims: computedKills, // For compatibility with existing UI
+      bonusPoints: 0,
+      visionAlive: finalAlive,
       alive: finalAlive,
       eliminated: finalIsEliminated,
+      forceDead: isManualDead,
       locked: Boolean(rawTeam.locked || rawTeam.isVisible !== false || isManualDead),
       ...(isManualDead ? { manualEliminated: true } : {}),
       isVisible: rawTeam.isVisible !== false,
@@ -463,6 +569,63 @@ export class ScoreboardStore {
     };
   }
 
+  _resolveActivePlayer(rawActive) {
+    if (!rawActive || typeof rawActive !== 'object') return null;
+    const rawColor = rawActive.teamColor || rawActive.colorName || this.spectatorTeam?.colorName;
+    const teamColor = this._resolveColorSlotKey(rawColor)
+      || (rawColor ? String(rawColor).trim().toUpperCase() : null);
+    const slot = Number(rawActive.slot);
+    if (!teamColor || !Number.isInteger(slot) || slot < 1 || slot > 4) return null;
+
+    const matchedTeam = this.teams.find(t => t.colorName === teamColor)
+      || (this.spectatorTeam?.colorName === teamColor ? this.spectatorTeam : null);
+    const resolvedIdentity = this._resolveTeamIdentity(teamColor, 'default', matchedTeam?.name, matchedTeam?.clanTag);
+    const playersList = Array.isArray(matchedTeam?.players) ? matchedTeam.players : [];
+    const matchedPl = playersList.find(p => Number(p.slot) === slot) || playersList[slot - 1] || null;
+
+    const hpList = Array.isArray(this.spectatorHp?.players) ? this.spectatorHp.players : [];
+    const hpEntry = hpList.find(h => Number(h.slot) === slot) || hpList[slot - 1] || null;
+    const hpVal = hpEntry && typeof hpEntry.hp === 'number'
+      ? Math.max(0, Math.min(200, Math.round(hpEntry.hp * 2)))
+      : (typeof rawActive.hp === 'number' ? Math.max(0, Math.min(200, Math.round(rawActive.hp))) : (matchedPl?.alive === false ? 0 : 200));
+    const state = String(hpEntry?.state || rawActive.state || (hpVal <= 0 ? 'DEAD' : 'ALIVE'));
+
+    const samePrev = this.activePlayer && this.activePlayer.teamColor === teamColor && Number(this.activePlayer.slot) === slot;
+    const defaultArmor = state === 'DEAD' ? 0 : 1;
+    const clampArmor = (v, prev) => (
+      v !== undefined && v !== null
+        ? Math.max(0, Math.min(5, Math.round(Number(v) || 0)))
+        : (samePrev && typeof prev === 'number' ? prev : defaultArmor)
+    );
+    const resolvedHelmet = clampArmor(rawActive.helmetLevel ?? rawActive.helmet, this.activePlayer?.helmetLevel);
+    const resolvedVest = clampArmor(rawActive.vestLevel ?? rawActive.vest, this.activePlayer?.vestLevel);
+    const gunsVal = Array.isArray(rawActive.guns)
+      ? rawActive.guns
+      : ((rawActive.primaryGun || rawActive.secondaryGun) ? [rawActive.primaryGun || null, rawActive.secondaryGun || null] : null);
+    const weaponsVal = rawActive.weapons && typeof rawActive.weapons === 'object'
+      ? {
+          primary: rawActive.weapons.primary ? String(rawActive.weapons.primary).trim() : null,
+          secondary: rawActive.weapons.secondary ? String(rawActive.weapons.secondary).trim() : null,
+          activeSlot: rawActive.weapons.activeSlot ? String(rawActive.weapons.activeSlot).trim() : null
+        }
+      : null;
+    const charVal = rawActive.character ?? rawActive.characterUrl ?? null;
+
+    return {
+      teamColor,
+      slot,
+      name: matchedPl?.name || resolvedIdentity.players[slot - 1] || rawActive.name || `Player_${slot}`,
+      kills: Number(matchedPl?.kills ?? rawActive.kills ?? 0),
+      hp: state === 'DEAD' ? 0 : hpVal,
+      state,
+      helmetLevel: resolvedHelmet,
+      vestLevel: resolvedVest,
+      ...(weaponsVal ? { weapons: weaponsVal } : (samePrev && this.activePlayer.weapons ? { weapons: this.activePlayer.weapons } : {})),
+      ...(gunsVal ? { guns: gunsVal } : (samePrev && this.activePlayer.guns ? { guns: this.activePlayer.guns } : {})),
+      ...(charVal ? { character: charVal } : (samePrev && this.activePlayer.character ? { character: this.activePlayer.character } : {}))
+    };
+  }
+
   syncScoreboard(payload) {
     if (!payload) {
       return this.getState();
@@ -534,6 +697,14 @@ export class ScoreboardStore {
           this.spectatorTeam = mappedSpecTeam;
         }
       }
+      if (payload.activePlayer !== undefined) {
+        this.activePlayer = payload.activePlayer ? this._resolveActivePlayer(payload.activePlayer) : null;
+      } else if (this.activePlayer && payload.spectatorTeamColor) {
+        const nextColor = this._resolveColorSlotKey(payload.spectatorTeamColor) || String(payload.spectatorTeamColor).trim().toUpperCase();
+        if (nextColor && nextColor !== this.activePlayer.teamColor) {
+          this.activePlayer = null;
+        }
+      }
       const existingBucket = this.streams.get(streamId);
       if (existingBucket) {
         existingBucket.lastSync = nowIso;
@@ -582,11 +753,13 @@ export class ScoreboardStore {
         const existing = mergedByKey.get(dedupKey);
         const existingLocked = Boolean(existing && existing.locked);
         if (existing && existing.manualEliminated) {
-          const lockedKills = team.isVisible ? Math.max(existing.kills || 0, team.kills || 0) : (existing.kills || 0);
+          const lockedVisionKills = team.isVisible
+            ? Math.max(existing.visionKills ?? existing.kills ?? 0, team.visionKills ?? team.kills ?? 0)
+            : (existing.visionKills ?? existing.kills ?? 0);
           mergedByKey.set(dedupKey, {
             ...existing,
-            kills: lockedKills,
-            elims: lockedKills,
+            visionKills: lockedVisionKills,
+            visionAlive: 0,
             alive: 0,
             eliminated: true,
             hp: 0,
@@ -611,12 +784,12 @@ export class ScoreboardStore {
         if (existingLocked && (existing._lastVisibleMs || 0) > bucket.lastSyncMs) {
           continue;
         }
-        if (existing && existing.eliminated && team.eliminated && team.kills === 0 && existing.kills > 0) {
-          const lockedKills = Math.max(existing.kills || 0, team.kills || 0);
+        if (existing && existing.eliminated && team.eliminated && team.visionKills === 0 && (existing.visionKills ?? 0) > 0) {
+          const lockedVisionKills = Math.max(existing.visionKills ?? 0, team.visionKills ?? 0);
           mergedByKey.set(dedupKey, {
             ...existing,
-            kills: lockedKills,
-            elims: lockedKills,
+            visionKills: lockedVisionKills,
+            visionAlive: 0,
             alive: 0,
             eliminated: true,
             hp: 0,
@@ -636,7 +809,61 @@ export class ScoreboardStore {
 
   _recomputeStandings(teamsList) {
     const spectatedColor = this.spectatorTeam?.colorName || null;
-    const updatedTeams = teamsList.map((t) => ({ ...t }));
+    const updatedTeams = teamsList.map((t) => {
+      const colKey = String(t.colorName || '').trim().toUpperCase();
+      const ov = this.adminOverrides[colKey] || {};
+      const killDelta = Number(ov.killDelta || 0);
+      const bonusPoints = Number(ov.pointsDelta || 0);
+      const forceDead = ov.forceDead === true || this.manualEliminatedColors.has(colKey) || Boolean(t.manualEliminated);
+      const rawVisionKills = typeof t.visionKills === 'number' ? t.visionKills : Math.max(0, Number(t.kills || 0) - killDelta);
+      const finalKills = Math.max(0, rawVisionKills + killDelta);
+
+      const rawVisionAlive = typeof t.visionAlive === 'number' ? t.visionAlive : Number(t.alive ?? 4);
+      let nextAlive;
+      let nextEliminated;
+      let nextPlayers = Array.isArray(t.players) ? t.players.map((p) => ({ ...p })) : [];
+
+      if (forceDead) {
+        nextAlive = 0;
+        nextEliminated = true;
+        nextPlayers = nextPlayers.map((p) => ({
+          ...p,
+          alive: false,
+          hp: 0,
+          hpState: 'DEAD',
+          color: 'DEAD',
+          hex: '#555555'
+        }));
+      } else if (ov.forceDead === false) {
+        // Explicit admin Restore removes dead latch; revive to raw vision alive or at least 1 alive player
+        const baseAlive = rawVisionAlive > 0 ? rawVisionAlive : 4;
+        nextAlive = baseAlive;
+        nextEliminated = false;
+        nextPlayers = nextPlayers.map((p, idx) => (
+          idx < baseAlive
+            ? { ...p, alive: true, hp: p.hp > 0 ? p.hp : 100, hpState: p.hpState === 'DEAD' ? 'ALIVE' : p.hpState }
+            : { ...p, alive: false, hp: 0, hpState: 'DEAD' }
+        ));
+      } else {
+        nextEliminated = rawVisionAlive <= 0 || Boolean(t.eliminated);
+        nextAlive = nextEliminated ? 0 : rawVisionAlive;
+      }
+
+      return {
+        ...t,
+        visionKills: rawVisionKills,
+        killDelta,
+        kills: finalKills,
+        elims: finalKills,
+        bonusPoints,
+        visionAlive: rawVisionAlive,
+        alive: nextAlive,
+        eliminated: nextEliminated,
+        forceDead,
+        hp: nextEliminated ? 0 : t.hp,
+        players: nextPlayers
+      };
+    });
 
     // Track exact elimination order so dead teams lock their placement points
     for (const t of updatedTeams) {
@@ -699,17 +926,19 @@ export class ScoreboardStore {
       }
 
       const killPts = Math.round(((t.kills || 0) * kp) * 100) / 100;
-      const totalPts = Math.round((killPts + placementPts) * 100) / 100;
+      const bonusPts = Number(t.bonusPoints || 0);
+      const totalPts = Math.round((killPts + placementPts + bonusPts) * 100) / 100;
       t.placement = placement;
       t.placementPoints = placementPts;
       t.killPoints = killPts;
       t.points = totalPts;
     });
 
-    // Rank collectively by kills DESC, then alive DESC, then canonical 12-team sequence
+    // Rank collectively by total points DESC, then final kills DESC, then alive DESC, then canonical slot sequence
     updatedTeams.sort((a, b) => {
-      if (b.kills !== a.kills) return b.kills - a.kills;
-      if (b.alive !== a.alive) return b.alive - a.alive;
+      if ((b.points ?? 0) !== (a.points ?? 0)) return (b.points ?? 0) - (a.points ?? 0);
+      if ((b.kills ?? 0) !== (a.kills ?? 0)) return (b.kills ?? 0) - (a.kills ?? 0);
+      if ((b.alive ?? 0) !== (a.alive ?? 0)) return (b.alive ?? 0) - (a.alive ?? 0);
       const slotA = SLOT_INDEX_BY_COLOR.has(a.colorName) ? SLOT_INDEX_BY_COLOR.get(a.colorName) : 99;
       const slotB = SLOT_INDEX_BY_COLOR.has(b.colorName) ? SLOT_INDEX_BY_COLOR.get(b.colorName) : 99;
       if (slotA !== slotB) return slotA - slotB;
@@ -763,6 +992,9 @@ export class ScoreboardStore {
     this.totalKills = this.teams.reduce((sum, t) => sum + t.kills, 0);
     this.squadsAlive = this.teams.filter(t => t.alive > 0 && !t.eliminated).length;
     this.totalPlayersAlive = this.teams.reduce((sum, t) => sum + t.alive, 0);
+    if (this.activePlayer) {
+      this.activePlayer = this._resolveActivePlayer(this.activePlayer);
+    }
 
     return this.getState();
   }
@@ -773,14 +1005,21 @@ export class ScoreboardStore {
     const rawColor = payload.colorName ?? payload.color ?? payload.team;
     const targetColor = this._resolveColorSlotKey(rawColor) || (rawColor ? String(rawColor).trim().toUpperCase() : null);
 
-    if (targetColor) this.manualEliminatedColors.add(targetColor);
+    if (targetColor) {
+      this.manualEliminatedColors.add(targetColor);
+      const cur = this.adminOverrides[targetColor] || { killDelta: 0, pointsDelta: 0 };
+      this.adminOverrides[targetColor] = { ...cur, forceDead: true };
+      this._saveAdminOverrides();
+    }
     if (targetId) this.manualEliminatedIds.add(targetId);
 
     const isMatch = (t) => (targetId && t.id === targetId) || (targetColor && t.colorName === targetColor);
     const markDead = (t) => ({
       ...t,
+      visionAlive: 0,
       alive: 0,
       eliminated: true,
+      forceDead: true,
       hp: 0,
       locked: true,
       manualEliminated: true,
@@ -848,8 +1087,10 @@ export class ScoreboardStore {
         }
       },
       leaderboard: this.teams,
+      adminOverrides: this.adminOverrides,
       spectatorHp: this.spectatorHp,
       spectatorTeam: this.spectatorTeam,
+      activePlayer: this.activePlayer,
       killFeed: [],
       pendingReviews: []
     };
