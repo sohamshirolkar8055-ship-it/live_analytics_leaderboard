@@ -205,7 +205,8 @@ function PublicRoute() {
           />
         </div>
       </div>
-      );
+    </div>
+  );
 }
 
       function AdminSessionView({user, token, onLogout}) {
